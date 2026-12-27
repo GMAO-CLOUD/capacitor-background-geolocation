@@ -45,7 +45,7 @@ struct StationaryDetector {
     let radius: Double
     let timeout: TimeInterval
     private(set) var isStationary = false
-    private var anchor: CLLocation?
+    private(set) var anchor: CLLocation?
     private var anchorTime: TimeInterval = 0
 
     init(radius: Double, timeout: TimeInterval) {
@@ -120,6 +120,14 @@ struct WatcherConfig {
     var stationaryRadius = 100.0
 }
 
+// Regions outlive the app, so this prefix identifies those left behind.
+let regionPrefix = "BackgroundGeolocation."
+
+// How long to look for a precise location after the device seems to have left
+// its resting place, and for a coarse one after the app is opened.
+let departureCheckDuration: TimeInterval = 60
+let foregroundCheckDuration: TimeInterval = 15
+
 class Watcher {
     let callbackId: String
     let locationManager: CLLocationManager = CLLocationManager()
@@ -132,6 +140,15 @@ class Watcher {
     private var detector: StationaryDetector?
     private var timer: Timer?
     private var lastReported: CLLocation?
+    // Monitored by iOS while the device is stationary. Nil otherwise.
+    private var region: CLCircularRegion?
+    // Whether iOS is trusted to report the departure, so that updates are kept
+    // to a minimum.
+    private var isResting = false
+    // Whether GPS is being used to find out if a stationary device has left.
+    private var isCheckingDeparture = false
+    // Until when to wait for a precise location after a departure.
+    private var departureDeadline: TimeInterval = 0
     init(
         _ id: String,
         config: WatcherConfig,
@@ -146,17 +163,19 @@ class Watcher {
                 timeout: config.stationaryTimeout
             )
         }
-        configure()
     }
     func start() {
         // Avoid unnecessary calls to startUpdatingLocation, which can
         // result in extraneous invocations of didFailWithError.
         if !isUpdatingLocation {
+            configure()
             locationManager.startUpdatingLocation()
             isUpdatingLocation = true
         }
+        updateMonitoring()
     }
     func stop() {
+        stopMonitoring()
         timer?.invalidate()
         timer = nil
         if isUpdatingLocation {
@@ -164,26 +183,167 @@ class Watcher {
             isUpdatingLocation = false
         }
     }
+    // iOS only reports departures reliably under these conditions.
+    private var canMonitor: Bool {
+        if #available(iOS 14, *),
+           locationManager.accuracyAuthorization != .fullAccuracy {
+            return false
+        }
+        return (
+            locationManager.allowsBackgroundLocationUpdates
+            && CLLocationManager.authorizationStatus() == .authorizedAlways
+            && CLLocationManager.isMonitoringAvailable(
+                for: CLCircularRegion.self
+            )
+            && UIApplication.shared.backgroundRefreshStatus == .available
+        )
+    }
+    // The conditions may change at any time.
+    func updateMonitoring() {
+        if region != nil && !canMonitor {
+            stopMonitoring()
+            configure()
+        } else {
+            startMonitoring()
+        }
+    }
+    private func startMonitoring() {
+        guard isUpdatingLocation, canMonitor, region == nil,
+              let detector = detector, detector.isStationary,
+              let anchor = detector.anchor else {
+            return
+        }
+        let region = CLCircularRegion(
+            center: anchor.coordinate,
+            radius: min(
+                config.stationaryRadius,
+                locationManager.maximumRegionMonitoringDistance
+            ),
+            identifier: regionPrefix + callbackId
+        )
+        self.region = region
+        locationManager.startMonitoring(for: region)
+    }
+    private func stopMonitoring() {
+        if let region = region {
+            locationManager.stopMonitoring(for: region)
+        }
+        region = nil
+        isResting = false
+        isCheckingDeparture = false
+    }
+    private func isMonitoring(_ region: CLRegion?) -> Bool {
+        return (
+            region != nil && region?.identifier == self.region?.identifier
+        )
+    }
+    func onMonitoringStarted(_ region: CLRegion) {
+        if isMonitoring(region) {
+            locationManager.requestState(for: region)
+        }
+    }
+    func onMonitoringFailed(_ region: CLRegion?) {
+        if isMonitoring(region) {
+            stopMonitoring()
+            configure()
+        }
+    }
+    // Called on request, and also whenever the boundary is crossed.
+    func onRegionState(_ state: CLRegionState, for region: CLRegion) {
+        guard isMonitoring(region) else {
+            return
+        }
+        // iOS must be sure that the device is inside, because otherwise it might
+        // never cross the boundary.
+        if state == .inside && !isResting && timer == nil && canMonitor {
+            isResting = true
+            configure()
+        } else if state == .outside && isResting {
+            check(departure: true)
+        }
+    }
+    // The app was opened, which is a chance to notice a departure that iOS did
+    // not report.
+    func onForeground() {
+        if isResting {
+            check(departure: false)
+        }
+    }
+    // Obtains better locations for a while. If the device turns out to have left
+    // then 'onLocation' takes over, otherwise it goes back to rest.
+    private func check(departure: Bool) {
+        isResting = false
+        isCheckingDeparture = departure
+        configure()
+        timer = Timer.scheduledTimer(
+            withTimeInterval: (
+                departure ? departureCheckDuration : foregroundCheckDuration
+            ),
+            repeats: false
+        ) { [weak self] _ in
+            guard let self = self else {
+                return
+            }
+            self.timer = nil
+            self.isCheckingDeparture = false
+            self.configure()
+            self.requestState()
+        }
+    }
+    private func requestState() {
+        if let region = region, !isResting, timer == nil {
+            locationManager.requestState(for: region)
+        }
+    }
     func onLocation(_ location: CLLocation) {
-        let wasStationary = detector?.isStationary ?? false
+        // A location may be delivered just after updates were stopped.
+        if !isUpdatingLocation {
+            return
+        }
+        let wasSavingPower = isSavingPower
         // Coarse fixes are good enough to notice that the device has moved away,
         // even if they are too inaccurate to be reported.
         let changed = (
             detector?.onFix(location, time: monotonicTime()) == true
         )
         if changed {
-            configure()
+            onStationaryChanged()
+        } else {
+            requestState()
         }
         scheduleTick()
         // Fixes obtained in power saving mode are never reported.
-        if wasStationary || !isValid(location) {
+        if wasSavingPower || !isValid(location) {
             return
+        }
+        // GPS takes a while to start. In the meantime, estimated positions would
+        // put the beginning of the journey in the wrong place.
+        if monotonicTime() < departureDeadline {
+            if location.horizontalAccuracy > max(
+                config.desiredAccuracy,
+                kCLLocationAccuracyHundredMeters
+            ) {
+                return
+            }
+            departureDeadline = 0
         }
         // The timeout may elapse on the arrival of a fix, rather than in 'onTick'.
         if changed && detector?.isStationary == true {
             report(location, stationary: true)
-        } else if isFarEnough(location) {
+        } else if detector?.isStationary != true && isFarEnough(location) {
             report(location, stationary: false)
+        }
+    }
+    private func onStationaryChanged() {
+        timer?.invalidate()
+        timer = nil
+        stopMonitoring()
+        configure()
+        if detector?.isStationary == true {
+            departureDeadline = 0
+            startMonitoring()
+        } else {
+            departureDeadline = monotonicTime() + departureCheckDuration
         }
     }
     private func report(_ location: CLLocation, stationary: Bool) {
@@ -226,10 +386,22 @@ class Watcher {
             )
         )
     }
+    private var isSavingPower: Bool {
+        return detector?.isStationary == true && !isCheckingDeparture
+    }
     private func configure() {
-        if let detector = detector, detector.isStationary {
-            // GPS is not needed for this accuracy. Updates are not stopped
-            // altogether because iOS would then suspend the app.
+        if let detector = detector, isSavingPower {
+            // GPS is not needed for this accuracy. Updates are never stopped
+            // altogether, not even while iOS monitors the region: iOS would
+            // suspend the app and, if they were started again in the background,
+            // do so again 10 seconds later.
+            if isResting {
+                locationManager.desiredAccuracy = (
+                    kCLLocationAccuracyThreeKilometers
+                )
+                locationManager.distanceFilter = CLLocationDistanceMax
+                return
+            }
             locationManager.desiredAccuracy = max(
                 config.desiredAccuracy,
                 kCLLocationAccuracyHundredMeters
@@ -266,7 +438,7 @@ class Watcher {
             if let location = locationManager.location, isValid(location) {
                 report(location, stationary: true)
             }
-            configure()
+            onStationaryChanged()
         }
         scheduleTick()
     }
@@ -287,6 +459,39 @@ public class BackgroundGeolocation: CAPPlugin,
 
     @objc public override func load() {
         UIDevice.current.isBatteryMonitoringEnabled = true
+        DispatchQueue.main.async {
+            // The app may have been terminated while the device was stationary.
+            let manager = CLLocationManager()
+            for region in manager.monitoredRegions where (
+                region.identifier.hasPrefix(regionPrefix)
+            ) {
+                manager.stopMonitoring(for: region)
+            }
+        }
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(onForeground),
+            name: UIApplication.willEnterForegroundNotification,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(onBackgroundRefreshChange),
+            name: UIApplication.backgroundRefreshStatusDidChangeNotification,
+            object: nil
+        )
+    }
+
+    @objc private func onBackgroundRefreshChange() {
+        for watcher in watchers {
+            watcher.updateMonitoring()
+        }
+    }
+
+    @objc private func onForeground() {
+        for watcher in watchers {
+            watcher.onForeground()
+        }
     }
 
     @objc func addWatcher(_ call: CAPPluginCall) {
@@ -449,6 +654,37 @@ public class BackgroundGeolocation: CAPPlugin,
             ) {
                 watcher.onLocation(location)
             }
+        }
+    }
+
+    // Region events are sent to every location manager in the app, so watchers
+    // recognise them by the region.
+    public func locationManager(
+        _ manager: CLLocationManager,
+        didStartMonitoringFor region: CLRegion
+    ) {
+        for watcher in watchers {
+            watcher.onMonitoringStarted(region)
+        }
+    }
+
+    public func locationManager(
+        _ manager: CLLocationManager,
+        monitoringDidFailFor region: CLRegion?,
+        withError error: Error
+    ) {
+        for watcher in watchers {
+            watcher.onMonitoringFailed(region)
+        }
+    }
+
+    public func locationManager(
+        _ manager: CLLocationManager,
+        didDetermineState state: CLRegionState,
+        for region: CLRegion
+    ) {
+        for watcher in watchers {
+            watcher.onRegionState(state, for: region)
         }
     }
 
