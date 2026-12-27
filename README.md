@@ -1,6 +1,8 @@
 # Background Geolocation
 A Capacitor plugin that lets you receive geolocation updates even while the app is backgrounded. Only iOS and Android platforms are supported.
 
+This is a fork of [@capacitor-community/background-geolocation](https://github.com/capacitor-community/background-geolocation), maintained by [GMAO CLOUD](https://gmao.cloud). It adds options to [save power](#saving-power), most notably by not using GPS while the device is stationary. It is a drop-in replacement: the package name and the API are the same, and the new options are disabled by default.
+
 ## Usage
 
 ```javascript
@@ -124,18 +126,28 @@ const BackgroundGeolocation = registerPlugin<BackgroundGeolocationPlugin>("Backg
 
 ## Installation
 
-Different versions of the plugin support different versions of Capacitor:
+Install the branch for your version of Capacitor:
 
-| Capacitor  | Plugin |
-|------------|--------|
-| v2         | v0.3   |
-| v3-v8      | v1     |
-| v9         | v2     |
+| Capacitor | Branch                      | Minimum Android | Minimum iOS |
+|-----------|-----------------------------|-----------------|-------------|
+| v9        | `feature/battery-saving-v9` | 8 (API 26)      | 16          |
+| v3 to v8  | `feature/battery-saving`    | 7 (API 24)      | As required by Capacitor |
+
+Both branches have the same features. They are built against Capacitor v9 and v8. Earlier versions should work, but have not been tested with this fork.
 
 ```sh
-npm install @capacitor-community/background-geolocation
-npx cap update
+# Capacitor v9
+npm install "github:GMAO-CLOUD/capacitor-background-geolocation#feature/battery-saving-v9"
+
+# Capacitor v3 to v8
+npm install "github:GMAO-CLOUD/capacitor-background-geolocation#feature/battery-saving"
+
+npx cap sync
 ```
+
+For reproducible builds, replace the name of the branch with a commit hash.
+
+On Android, `play-services-location` must be version 21 or later. This only matters if your app overrides `playServicesLocationVersion`.
 
 ### iOS
 Add the following keys to `Info.plist.`:
@@ -207,7 +219,72 @@ Configration specific to Android can be made in `strings.xml`:
 
 ```
 
+## Saving power
+
+By default, the plugin obtains the most precise location available as often as possible, which drains the battery. `distanceFilter` reduces how many locations are reported, but not how often GPS is used. These options do more:
+
+| Option                 | Default  | Platform | Description |
+|------------------------|----------|----------|-------------|
+| `desiredAccuracy`      | `"best"` | Both     | `"best"`, `"high"` (about 10 m, same as `"best"` on Android), `"balanced"` (about 100 m) or `"low"` (kilometres). |
+| `interval`             | `1000`   | Android  | How often to obtain a location, in milliseconds. |
+| `stationaryTimeout`    | `0`      | Both     | Save power after this many milliseconds in the same place. Zero disables it. |
+| `stationaryRadius`     | `100`    | Both     | How far the device must move, in metres, before normal updates resume. At least 25. |
+| `stationaryInterval`   | `120000` | Android  | How often to check whether a stationary device has moved, in milliseconds. |
+| `accuracyFilter`       | `0`      | Both     | Discard locations whose accuracy is worse than this many metres. Zero disables it. |
+| `elasticityMultiplier` | `0`      | Both     | Increase `distanceFilter` with speed. Zero disables it. |
+
+This is a reasonable starting point for tracking someone who drives between places of work:
+
+```javascript
+BackgroundGeolocation.addWatcher(
+    {
+        backgroundTitle: "Tracking You.",
+        backgroundMessage: "Cancel to prevent battery drain.",
+        distanceFilter: 100,
+        desiredAccuracy: "high",
+        accuracyFilter: 200,
+        interval: 15000,
+        stationaryTimeout: 300000
+    },
+    callback
+);
+```
+
+### Stationary devices
+
+When the device has remained within `stationaryRadius` for `stationaryTimeout`:
+
+1. The place where it came to rest is reported, even if it is closer than `distanceFilter` to the previous location.
+2. GPS is no longer requested. The device's position is estimated from Wi-Fi and cell towers instead, and is not reported.
+3. Once the device is certain to have left the circle, normal updates resume.
+
+On Android, the position is checked every `stationaryInterval`. If the device has a significant motion sensor, it is also checked soon after the device is carried away. On iOS, updates continue at a lower accuracy because the app would be suspended if they stopped.
+
+No additional permissions are required. The price is that the beginning of each journey is not recorded: at least `stationaryRadius`, and more where the estimated position is imprecise.
+
+### Elastic distance filter
+
+`distanceFilter` is multiplied by `elasticityMultiplier` for every 5 metres per second of speed, up to 1000 metres. It never falls below `distanceFilter`. With a `distanceFilter` of 100 and a multiplier of 1:
+
+| Speed    | Distance between locations |
+|----------|----------------------------|
+| 5 km/h   | 100 m |
+| 50 km/h  | 300 m |
+| 110 km/h | 600 m |
+
+This does not reduce the use of GPS, but it does reduce the work that your app has to do.
+
+### Acknowledgements
+
+The stationary mode and the elastic distance filter are inspired by [mauron85/cordova-plugin-background-geolocation](https://github.com/mauron85/cordova-plugin-background-geolocation) and by the public documentation of [Transistor Software](https://docs.transistorsoft.com/help/philosophy/). They are independent implementations, and this project is not affiliated with either.
+
 ## Changelog
+
+### Unreleased
+- Add the `desiredAccuracy`, `accuracyFilter`, `interval`,
+  `elasticityMultiplier`, `stationaryTimeout`, `stationaryRadius` and
+  `stationaryInterval` options.
+- On Android, `play-services-location` v21 is now the minimum.
 
 ### v2.0.0
 - BREAKING: Requires Capacitor v9. Use v1 for Capacitor v3 to v8.

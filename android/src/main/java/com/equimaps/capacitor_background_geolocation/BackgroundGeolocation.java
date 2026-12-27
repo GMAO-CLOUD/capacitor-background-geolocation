@@ -29,6 +29,7 @@ import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.CapacitorPlugin;
 import com.getcapacitor.annotation.Permission;
 import com.getcapacitor.annotation.PermissionCallback;
+import com.google.android.gms.location.Priority;
 import com.google.android.gms.location.LocationServices;
 import com.google.android.gms.tasks.OnSuccessListener;
 
@@ -159,8 +160,40 @@ public class BackgroundGeolocation extends Plugin {
         service.addWatcher(
                 call.getCallbackId(),
                 backgroundNotification,
-                call.getFloat("distanceFilter", 0f)
+                getWatcherConfig(call)
         );
+    }
+
+    private static BackgroundGeolocationService.WatcherConfig getWatcherConfig(PluginCall call) {
+        BackgroundGeolocationService.WatcherConfig config =
+                new BackgroundGeolocationService.WatcherConfig();
+        config.distanceFilter = call.getFloat("distanceFilter", config.distanceFilter);
+        config.accuracyFilter = call.getFloat("accuracyFilter", config.accuracyFilter);
+        config.interval = Math.max(0, getMillis(call, "interval", config.interval));
+        config.elasticityMultiplier = call.getFloat(
+                "elasticityMultiplier", config.elasticityMultiplier
+        );
+        config.stationaryTimeout = getMillis(
+                call, "stationaryTimeout", config.stationaryTimeout
+        );
+        config.stationaryRadius = Math.max(
+                25, call.getFloat("stationaryRadius", config.stationaryRadius)
+        );
+        config.stationaryInterval = Math.max(
+                1000, getMillis(call, "stationaryInterval", config.stationaryInterval)
+        );
+        String accuracy = call.getString("desiredAccuracy", "best");
+        if ("balanced".equals(accuracy)) {
+            config.priority = Priority.PRIORITY_BALANCED_POWER_ACCURACY;
+        } else if ("low".equals(accuracy)) {
+            config.priority = Priority.PRIORITY_LOW_POWER;
+        }
+        return config;
+    }
+
+    // PluginCall.getLong returns the default if the number fits in an Integer.
+    private static long getMillis(PluginCall call, String name, long defaultValue) {
+        return (long) call.getData().optDouble(name, defaultValue);
     }
 
     @PermissionCallback
