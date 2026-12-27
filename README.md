@@ -260,7 +260,7 @@ When the device has remained within `stationaryRadius` for `stationaryTimeout`:
 2. GPS is no longer requested. The device's position is estimated from Wi-Fi and cell towers instead, and is not reported.
 3. Once the device is certain to have left the circle, normal updates resume.
 
-On Android, the estimated position is checked every `stationaryInterval`. Because it may be unavailable, for example without network coverage, a single fix is also requested with the usual accuracy, for 20 seconds at most: soon after motion is sensed or, on devices without a significant motion sensor, every `stationaryInterval` (every minute at most). On iOS, updates continue at a lower accuracy because the app would be suspended if they stopped.
+On Android, the estimated position is checked every `stationaryInterval`. Because it may be unavailable, for example without network coverage, a single fix is also requested with the usual accuracy, for 20 seconds at most: soon after motion is sensed or, on devices without a significant motion sensor, every `stationaryInterval` (every minute at most). On iOS, updates continue at a lower accuracy because the app would be suspended if they stopped. With the "Always" permission, precise location and Background App Refresh, iOS also monitors the circle, so the accuracy is reduced to a minimum and GPS is used for up to a minute to confirm each departure. The iOS 27 simulator can not monitor circles.
 
 No additional permissions are required. The price is that the beginning of each journey is not recorded: at least `stationaryRadius`, and more where the estimated position is imprecise.
 
