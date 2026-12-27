@@ -63,7 +63,7 @@ public class BackgroundGeolocation extends Plugin {
                         @Override
                         public void onSuccess(Location location) {
                             if (location != null) {
-                                call.resolve(formatLocation(location));
+                                call.resolve(formatLocation(location, false));
                             }
                         }
                     }
@@ -254,7 +254,7 @@ public class BackgroundGeolocation extends Plugin {
         }
     }
 
-    private static JSObject formatLocation(Location location) {
+    private static JSObject formatLocation(Location location, boolean stationary) {
         JSObject obj = new JSObject();
         obj.put("latitude", location.getLatitude());
         obj.put("longitude", location.getLongitude());
@@ -271,6 +271,7 @@ public class BackgroundGeolocation extends Plugin {
         // installation of apps which have the power to simulate location
         // readings in other apps.
         obj.put("simulated", location.isFromMockProvider());
+        obj.put("stationary", stationary);
         obj.put("speed", location.hasSpeed() ? location.getSpeed() : JSONObject.NULL);
         obj.put("bearing", location.hasBearing() ? location.getBearing() : JSONObject.NULL);
         obj.put("time", location.getTime());
@@ -288,7 +289,10 @@ public class BackgroundGeolocation extends Plugin {
             }
             Location location = intent.getParcelableExtra("location");
             if (location != null) {
-                call.resolve(formatLocation(location));
+                call.resolve(formatLocation(
+                        location,
+                        intent.getBooleanExtra("stationary", false)
+                ));
             } else {
                 Logger.debug("No locations received");
             }

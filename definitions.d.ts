@@ -122,6 +122,13 @@ export interface Location {
      */
     simulated: boolean;
     /**
+     * `true` if this is where the device came to rest, see "stationaryTimeout".
+     * No more locations will be delivered until the device moves away, so this
+     * is the time to send any that are queued. It may repeat the previous
+     * location, in which case "time" is the same.
+     */
+    stationary: boolean;
+    /**
      * Deviation from true north in degrees (or null).
      */
     bearing: number | null;
