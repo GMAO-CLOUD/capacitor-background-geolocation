@@ -84,7 +84,8 @@ public class BackgroundGeolocationService extends Service {
         // Null unless the detection of stationary devices is enabled.
         private final StationaryDetector detector;
         private boolean started = false;
-        private Location lastAccurate;
+        // The last accurate fix that was within the detector's circle.
+        private Location lastNearby;
         private Location lastReported;
 
         private final LocationCallback locationCallback = new LocationCallback() {
@@ -307,17 +308,17 @@ public class BackgroundGeolocationService extends Service {
                     : "Device is moving"
             );
             // The distance filter may have withheld the place where the device
-            // came to rest.
+            // came to rest. Even if it did not, the app must learn that this is
+            // the last location for a while.
             if (
                     detector.isStationary()
-                    && lastAccurate != null
-                    && lastAccurate != lastReported
+                    && lastNearby != null
                     && detector.isNearAnchor(
-                            lastAccurate.getLatitude(),
-                            lastAccurate.getLongitude()
+                            lastNearby.getLatitude(),
+                            lastNearby.getLongitude()
                     )
             ) {
-                report(lastAccurate);
+                report(lastNearby, true);
             }
             stop();
             start();
@@ -344,9 +345,17 @@ public class BackgroundGeolocationService extends Service {
                     location.getElapsedRealtimeNanos() / 1000000
             );
             if (reportable) {
-                lastAccurate = location;
+                if (
+                        detector != null
+                        && detector.isNearAnchor(
+                                location.getLatitude(),
+                                location.getLongitude()
+                        )
+                ) {
+                    lastNearby = location;
+                }
                 if (isFarEnough(location)) {
-                    report(location);
+                    report(location, false);
                 }
             }
             if (changed) {
@@ -361,18 +370,24 @@ public class BackgroundGeolocationService extends Service {
             return (
                     !filtersDistance()
                     || lastReported == null
-                    || location.distanceTo(lastReported) >= DistanceFilter.scale(
-                            config.distanceFilter,
-                            config.elasticityMultiplier,
-                            location.hasSpeed() ? location.getSpeed() : 0
+                    // An imprecise fix must be further away than its own error,
+                    // otherwise it would be mistaken for movement.
+                    || location.distanceTo(lastReported) >= Math.max(
+                            location.hasAccuracy() ? location.getAccuracy() : 0,
+                            DistanceFilter.scale(
+                                    config.distanceFilter,
+                                    config.elasticityMultiplier,
+                                    location.hasSpeed() ? location.getSpeed() : 0
+                            )
                     )
             );
         }
 
-        private void report(Location location) {
+        private void report(Location location, boolean stationary) {
             lastReported = location;
             Intent intent = new Intent(ACTION_BROADCAST);
             intent.putExtra("location", location);
+            intent.putExtra("stationary", stationary);
             intent.putExtra("id", id);
             LocalBroadcastManager.getInstance(
                     getApplicationContext()

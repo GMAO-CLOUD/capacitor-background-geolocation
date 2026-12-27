@@ -6,7 +6,10 @@ import CoreLocation
 // Avoids a bewildering type warning.
 let null = Optional<Double>.none as Any
 
-func formatLocation(_ location: CLLocation) -> PluginCallResultData {
+func formatLocation(
+    _ location: CLLocation,
+    stationary: Bool
+) -> PluginCallResultData {
     var simulated = false;
     if #available(iOS 15, *) {
         // Prior to iOS 15, it was not possible to detect simulated locations.
@@ -23,6 +26,7 @@ func formatLocation(_ location: CLLocation) -> PluginCallResultData {
         "altitude": location.altitude,
         "altitudeAccuracy": location.verticalAccuracy,
         "simulated": simulated,
+        "stationary": stationary,
         "speed": location.speed < 0 ? null : location.speed,
         "bearing": location.course < 0 ? null : location.course,
         "time": NSNumber(
@@ -121,7 +125,8 @@ class Watcher {
     let locationManager: CLLocationManager = CLLocationManager()
     private let created = Date()
     private let config: WatcherConfig
-    private let onReport: (CLLocation) -> Void
+    // The flag is true if this is where the device came to rest.
+    private let onReport: (CLLocation, Bool) -> Void
     private var isUpdatingLocation: Bool = false
     // Nil unless the detection of stationary devices is enabled.
     private var detector: StationaryDetector?
@@ -130,7 +135,7 @@ class Watcher {
     init(
         _ id: String,
         config: WatcherConfig,
-        onReport: @escaping (CLLocation) -> Void
+        onReport: @escaping (CLLocation, Bool) -> Void
     ) {
         callbackId = id
         self.config = config
@@ -163,18 +168,27 @@ class Watcher {
         let wasStationary = detector?.isStationary ?? false
         // Coarse fixes are good enough to notice that the device has moved away,
         // even if they are too inaccurate to be reported.
-        if detector?.onFix(location, time: monotonicTime()) == true {
+        let changed = (
+            detector?.onFix(location, time: monotonicTime()) == true
+        )
+        if changed {
             configure()
         }
         scheduleTick()
         // Fixes obtained in power saving mode are never reported.
-        if !wasStationary && isValid(location) && isFarEnough(location) {
-            report(location)
+        if wasStationary || !isValid(location) {
+            return
+        }
+        // The timeout may elapse on the arrival of a fix, rather than in 'onTick'.
+        if changed && detector?.isStationary == true {
+            report(location, stationary: true)
+        } else if isFarEnough(location) {
+            report(location, stationary: false)
         }
     }
-    private func report(_ location: CLLocation) {
+    private func report(_ location: CLLocation, stationary: Bool) {
         lastReported = location
-        onReport(location)
+        onReport(location, stationary)
     }
     private func isValid(_ location: CLLocation) -> Bool {
         return (
@@ -201,10 +215,15 @@ class Watcher {
         guard filtersDistance, let lastReported = lastReported else {
             return true
         }
-        return location.distance(from: lastReported) >= scaleDistanceFilter(
-            config.distanceFilter,
-            multiplier: config.elasticityMultiplier,
-            speed: location.speed
+        // An imprecise fix must be further away than its own error, otherwise it
+        // would be mistaken for movement.
+        return location.distance(from: lastReported) >= max(
+            location.horizontalAccuracy,
+            scaleDistanceFilter(
+                config.distanceFilter,
+                multiplier: config.elasticityMultiplier,
+                speed: location.speed
+            )
         )
     }
     private func configure() {
@@ -242,11 +261,10 @@ class Watcher {
     private func onTick() {
         if detector?.onTick(time: monotonicTime()) == true {
             // The distance filter may have withheld the place where the device
-            // came to rest.
-            if let location = locationManager.location,
-               isValid(location),
-               location.timestamp != lastReported?.timestamp {
-                report(location)
+            // came to rest. Even if it did not, the app must learn that this is
+            // the last location for a while.
+            if let location = locationManager.location, isValid(location) {
+                report(location, stationary: true)
             }
             configure()
         }
@@ -318,9 +336,9 @@ public class BackgroundGeolocation: CAPPlugin,
             let watcher = Watcher(
                 callbackId,
                 config: config
-            ) { [weak self = self] location in
+            ) { [weak self = self] location, stationary in
                 self?.bridge?.savedCall(withID: callbackId)?.resolve(
-                    formatLocation(location)
+                    formatLocation(location, stationary: stationary)
                 )
             }
             let manager = watcher.locationManager

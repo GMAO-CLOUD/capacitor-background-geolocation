@@ -89,6 +89,8 @@ BackgroundGeolocation.addWatcher(
     bearing: 159.60000610351562,
     // True if the location was simulated by software, rather than GPS.
     simulated: false,
+    // True if this is where the device came to rest. See "Stationary devices".
+    stationary: false,
     // Speed in metres per second (or null).
     speed: 23.51068878173828,
     // Time the location was produced, in milliseconds since the unix epoch.
@@ -254,7 +256,7 @@ BackgroundGeolocation.addWatcher(
 
 When the device has remained within `stationaryRadius` for `stationaryTimeout`:
 
-1. The place where it came to rest is reported, even if it is closer than `distanceFilter` to the previous location.
+1. The place where it came to rest is reported, even if it is closer than `distanceFilter` to the previous location. Its `stationary` property is `true`. If your app queues locations, send them now, because no more will arrive until the device moves away.
 2. GPS is no longer requested. The device's position is estimated from Wi-Fi and cell towers instead, and is not reported.
 3. Once the device is certain to have left the circle, normal updates resume.
 
@@ -274,6 +276,8 @@ No additional permissions are required. The price is that the beginning of each 
 
 This does not reduce the use of GPS, but it does reduce the work that your app has to do.
 
+When any of the power saving options is set, a location must also be further from the previous one than its own `accuracy`, so that imprecise locations are not mistaken for movement.
+
 ### Acknowledgements
 
 The stationary mode and the elastic distance filter are inspired by [mauron85/cordova-plugin-background-geolocation](https://github.com/mauron85/cordova-plugin-background-geolocation) and by the public documentation of [Transistor Software](https://docs.transistorsoft.com/help/philosophy/). They are independent implementations, and this project is not affiliated with either.
@@ -284,6 +288,7 @@ The stationary mode and the elastic distance filter are inspired by [mauron85/co
 - Add the `desiredAccuracy`, `accuracyFilter`, `interval`,
   `elasticityMultiplier`, `stationaryTimeout`, `stationaryRadius` and
   `stationaryInterval` options.
+- Add the `stationary` property to locations.
 - On Android, `play-services-location` v21 and Android 7 (API 24) are now the minimum.
 
 ### v1.2.27
