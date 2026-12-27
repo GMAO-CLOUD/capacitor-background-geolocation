@@ -19,6 +19,7 @@ import android.os.Looper;
 import android.os.SystemClock;
 
 import com.getcapacitor.Logger;
+import com.google.android.gms.location.CurrentLocationRequest;
 import com.google.android.gms.location.FusedLocationProviderClient;
 import com.google.android.gms.location.LocationAvailability;
 import com.google.android.gms.location.LocationCallback;
@@ -44,7 +45,15 @@ public class BackgroundGeolocationService extends Service {
     private static final int NOTIFICATION_ID = 28351;
 
     // The minimum time between location checks prompted by the motion sensor.
-    private static final long MOTION_CHECK_INTERVAL = 30000;
+    private static final long MOTION_CHECK_INTERVAL = 60000;
+
+    // The maximum duration of a location check.
+    private static final long CHECK_DURATION = 20000;
+
+    // The bounds of the time between location checks on devices without a motion
+    // sensor. The checks must not overlap, or GPS would always be in use.
+    private static final long MIN_CHECK_INTERVAL = 60000;
+    private static final long MAX_CHECK_INTERVAL = 24 * 60 * 60 * 1000;
 
     // Watchers are only accessed from the main thread.
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
@@ -198,14 +207,30 @@ public class BackgroundGeolocationService extends Service {
         }
 
         private void scheduleTick() {
-            if (detector == null || detector.isStationary() || tickScheduled) {
+            if (detector == null || tickScheduled) {
                 return;
             }
-            tickScheduled = true;
             long now = SystemClock.elapsedRealtime();
+            long delay;
+            if (!detector.isStationary()) {
+                delay = Math.max(1000, detector.remaining(now));
+            } else if (motionSensor == null) {
+                delay = Math.min(
+                        MAX_CHECK_INTERVAL,
+                        Math.max(MIN_CHECK_INTERVAL, config.stationaryInterval)
+                );
+            } else {
+                // Rearm the sensor when that is next allowed. If it already is,
+                // the sensor has been armed and there is nothing to wait for.
+                delay = lastMotionCheck + MOTION_CHECK_INTERVAL - now;
+                if (delay <= 0) {
+                    return;
+                }
+            }
+            tickScheduled = true;
             alarmManager.set(
                     AlarmManager.ELAPSED_REALTIME_WAKEUP,
-                    now + Math.max(1000, detector.remaining(now)),
+                    now + delay,
                     "BackgroundGeolocation",
                     tick,
                     mainHandler
@@ -217,7 +242,12 @@ public class BackgroundGeolocationService extends Service {
             if (!started) {
                 return;
             }
-            if (detector.onTick(SystemClock.elapsedRealtime())) {
+            if (detector.isStationary()) {
+                // If motion was sensed, the device may not have left the circle
+                // until after it was checked, so check it once more.
+                checkLocation();
+                armMotionSensor();
+            } else if (detector.onTick(SystemClock.elapsedRealtime())) {
                 onStationaryChanged();
             }
             scheduleTick();
@@ -243,9 +273,24 @@ public class BackgroundGeolocationService extends Service {
                 return;
             }
             lastMotionCheck = SystemClock.elapsedRealtime();
+            checkLocation();
+            // The sensor is rearmed by 'onTick'.
+            scheduleTick();
+        }
+
+        // Finds out whether a stationary device has been carried away. The usual
+        // priority is requested, briefly, because coarse fixes can not be relied
+        // upon. They are unavailable if there is no network nearby, or if the
+        // user has turned off Google Location Accuracy, in which case the
+        // provider may keep repeating the last known place.
+        private void checkLocation() {
             try {
                 client.getCurrentLocation(
-                        Priority.PRIORITY_BALANCED_POWER_ACCURACY,
+                        new CurrentLocationRequest.Builder()
+                                .setPriority(config.priority)
+                                .setDurationMillis(CHECK_DURATION)
+                                .setMaxUpdateAgeMillis(0)
+                                .build(),
                         null
                 ).addOnSuccessListener(location -> {
                     if (isSavingPower()) {
@@ -253,7 +298,6 @@ public class BackgroundGeolocationService extends Service {
                     }
                 });
             } catch (SecurityException ignore) {}
-            mainHandler.postDelayed(this::armMotionSensor, MOTION_CHECK_INTERVAL);
         }
 
         private void onStationaryChanged() {

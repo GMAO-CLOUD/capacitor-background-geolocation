@@ -258,7 +258,7 @@ When the device has remained within `stationaryRadius` for `stationaryTimeout`:
 2. GPS is no longer requested. The device's position is estimated from Wi-Fi and cell towers instead, and is not reported.
 3. Once the device is certain to have left the circle, normal updates resume.
 
-On Android, the position is checked every `stationaryInterval`. If the device has a significant motion sensor, it is also checked soon after the device is carried away. On iOS, updates continue at a lower accuracy because the app would be suspended if they stopped.
+On Android, the estimated position is checked every `stationaryInterval`. Because it may be unavailable, for example without network coverage, a single fix is also requested with the usual accuracy, for 20 seconds at most: soon after motion is sensed or, on devices without a significant motion sensor, every `stationaryInterval` (every minute at most). On iOS, updates continue at a lower accuracy because the app would be suspended if they stopped.
 
 No additional permissions are required. The price is that the beginning of each journey is not recorded: at least `stationaryRadius`, and more where the estimated position is imprecise.
 
