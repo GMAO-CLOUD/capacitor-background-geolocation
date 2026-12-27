@@ -33,15 +33,115 @@ func formatLocation(_ location: CLLocation) -> PluginCallResultData {
     ]
 }
 
+// Decides whether the device is moving or stationary. The device is stationary
+// once it has remained within 'radius' metres of an anchor point for 'timeout'
+// seconds, and is moving again as soon as a fix is certain to be outside of that
+// circle. This mirrors StationaryDetector.java.
+struct StationaryDetector {
+    let radius: Double
+    let timeout: TimeInterval
+    private(set) var isStationary = false
+    private var anchor: CLLocation?
+    private var anchorTime: TimeInterval = 0
+
+    init(radius: Double, timeout: TimeInterval) {
+        self.radius = radius
+        self.timeout = timeout
+    }
+
+    // Times come from a monotonic clock. Returns true if the state changed.
+    mutating func onFix(_ location: CLLocation, time: TimeInterval) -> Bool {
+        // A negative accuracy means that the coordinates are invalid.
+        if location.horizontalAccuracy < 0 {
+            return false
+        }
+        // The accuracy is subtracted so that an imprecise fix, which may be
+        // hundreds of metres away, is not mistaken for movement.
+        if let anchor = anchor, (
+            location.distance(from: anchor) - location.horizontalAccuracy
+            <= radius
+        ) {
+            return onTick(time: time)
+        }
+        anchor = location
+        anchorTime = time
+        let changed = isStationary
+        isStationary = false
+        return changed
+    }
+
+    // Fixes stop arriving when the device is still, so the passage of time must
+    // also be reported. Returns true if the state changed.
+    mutating func onTick(time: TimeInterval) -> Bool {
+        if anchor == nil || isStationary || time - anchorTime < timeout {
+            return false
+        }
+        isStationary = true
+        return true
+    }
+
+    // How long to wait before the next call to 'onTick'.
+    func remaining(time: TimeInterval) -> TimeInterval {
+        return anchor == nil ? timeout : max(0, anchorTime + timeout - time)
+    }
+}
+
+// Scales the distance filter with speed, so that locations are reported at a
+// similar rate whether the user is walking or driving. The speed is in metres
+// per second, or negative if unknown. This mirrors DistanceFilter.java.
+func scaleDistanceFilter(
+    _ distance: Double,
+    multiplier: Double,
+    speed: Double
+) -> Double {
+    let scaled = distance * multiplier * (max(0, speed) / 5).rounded()
+    return max(distance, min(1000, scaled))
+}
+
+// Unlike ProcessInfo.systemUptime, this clock does not pause during sleep.
+func monotonicTime() -> TimeInterval {
+    return Double(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)) / 1e9
+}
+
+struct WatcherConfig {
+    var stale = false
+    var desiredAccuracy = kCLLocationAccuracyBest
+    var distanceFilter = 0.0
+    // Increases the distance filter with speed. Zero disables it.
+    var elasticityMultiplier = 0.0
+    // Fixes less accurate than this are not reported. Zero means no limit.
+    var accuracyFilter = 0.0
+    // In seconds. Zero disables the detection of stationary devices.
+    var stationaryTimeout = 0.0
+    var stationaryRadius = 100.0
+}
+
 class Watcher {
     let callbackId: String
     let locationManager: CLLocationManager = CLLocationManager()
     private let created = Date()
-    private let allowStale: Bool
+    private let config: WatcherConfig
+    private let onReport: (CLLocation) -> Void
     private var isUpdatingLocation: Bool = false
-    init(_ id: String, stale: Bool) {
+    // Nil unless the detection of stationary devices is enabled.
+    private var detector: StationaryDetector?
+    private var timer: Timer?
+    private var lastReported: CLLocation?
+    init(
+        _ id: String,
+        config: WatcherConfig,
+        onReport: @escaping (CLLocation) -> Void
+    ) {
         callbackId = id
-        allowStale = stale
+        self.config = config
+        self.onReport = onReport
+        if config.stationaryTimeout > 0 {
+            detector = StationaryDetector(
+                radius: config.stationaryRadius,
+                timeout: config.stationaryTimeout
+            )
+        }
+        configure()
     }
     func start() {
         // Avoid unnecessary calls to startUpdatingLocation, which can
@@ -52,16 +152,105 @@ class Watcher {
         }
     }
     func stop() {
+        timer?.invalidate()
+        timer = nil
         if isUpdatingLocation {
             locationManager.stopUpdatingLocation()
             isUpdatingLocation = false
         }
     }
-    func isLocationValid(_ location: CLLocation) -> Bool {
+    func onLocation(_ location: CLLocation) {
+        let wasStationary = detector?.isStationary ?? false
+        // Coarse fixes are good enough to notice that the device has moved away,
+        // even if they are too inaccurate to be reported.
+        if detector?.onFix(location, time: monotonicTime()) == true {
+            configure()
+        }
+        scheduleTick()
+        // Fixes obtained in power saving mode are never reported.
+        if !wasStationary && isValid(location) && isFarEnough(location) {
+            report(location)
+        }
+    }
+    private func report(_ location: CLLocation) {
+        lastReported = location
+        onReport(location)
+    }
+    private func isValid(_ location: CLLocation) -> Bool {
         return (
-            allowStale ||
-            location.timestamp >= created
+            (config.stale || location.timestamp >= created)
+            && (
+                config.accuracyFilter <= 0
+                || (0...config.accuracyFilter).contains(
+                    location.horizontalAccuracy
+                )
+            )
         )
+    }
+    // Whether the distance filter is applied by this class, rather than by the
+    // location manager. The manager would measure the distance from fixes that
+    // were not reported, and hide movement from the detector.
+    private var filtersDistance: Bool {
+        return (
+            detector != nil
+            || config.elasticityMultiplier > 0
+            || config.accuracyFilter > 0
+        )
+    }
+    private func isFarEnough(_ location: CLLocation) -> Bool {
+        guard filtersDistance, let lastReported = lastReported else {
+            return true
+        }
+        return location.distance(from: lastReported) >= scaleDistanceFilter(
+            config.distanceFilter,
+            multiplier: config.elasticityMultiplier,
+            speed: location.speed
+        )
+    }
+    private func configure() {
+        if let detector = detector, detector.isStationary {
+            // GPS is not needed for this accuracy. Updates are not stopped
+            // altogether because iOS would then suspend the app.
+            locationManager.desiredAccuracy = max(
+                config.desiredAccuracy,
+                kCLLocationAccuracyHundredMeters
+            )
+            locationManager.distanceFilter = detector.radius / 2
+        } else {
+            locationManager.desiredAccuracy = config.desiredAccuracy
+            // It appears that setting distanceFilter to 0 can prevent
+            // subsequent location updates. See issue #88.
+            locationManager.distanceFilter = (
+                filtersDistance || config.distanceFilter <= 0
+                ? kCLDistanceFilterNone
+                : config.distanceFilter
+            )
+        }
+    }
+    private func scheduleTick() {
+        guard timer == nil, let detector = detector, !detector.isStationary else {
+            return
+        }
+        timer = Timer.scheduledTimer(
+            withTimeInterval: max(1, detector.remaining(time: monotonicTime())),
+            repeats: false
+        ) { [weak self] _ in
+            self?.timer = nil
+            self?.onTick()
+        }
+    }
+    private func onTick() {
+        if detector?.onTick(time: monotonicTime()) == true {
+            // The distance filter may have withheld the place where the device
+            // came to rest.
+            if let location = locationManager.location,
+               isValid(location),
+               location.timestamp != lastReported?.timestamp {
+                report(location)
+            }
+            configure()
+        }
+        scheduleTick()
     }
 }
 
@@ -88,28 +277,54 @@ public class BackgroundGeolocation: CAPPlugin,
         // CLLocationManager requires main thread
         DispatchQueue.main.async {
             let background = call.getString("backgroundMessage") != nil
-            let watcher = Watcher(
-                call.callbackId,
-                stale: call.getBool("stale") ?? false
-            )
-            let manager = watcher.locationManager
-            manager.delegate = self
             let externalPower = [
                 .full,
                 .charging
             ].contains(UIDevice.current.batteryState)
-            manager.desiredAccuracy = (
-                externalPower
-                ? kCLLocationAccuracyBestForNavigation
-                : kCLLocationAccuracyBest
-            )
-            var distanceFilter = call.getDouble("distanceFilter")
-            // It appears that setting manager.distanceFilter to 0 can prevent
-            // subsequent location updates. See issue #88.
-            if distanceFilter == nil || distanceFilter == 0 {
-                distanceFilter = kCLDistanceFilterNone
+            var config = WatcherConfig()
+            config.stale = call.getBool("stale") ?? config.stale
+            switch call.getString("desiredAccuracy") {
+            case "high":
+                config.desiredAccuracy = kCLLocationAccuracyNearestTenMeters
+            case "balanced":
+                config.desiredAccuracy = kCLLocationAccuracyHundredMeters
+            case "low":
+                config.desiredAccuracy = kCLLocationAccuracyKilometer
+            default:
+                config.desiredAccuracy = (
+                    externalPower
+                    ? kCLLocationAccuracyBestForNavigation
+                    : kCLLocationAccuracyBest
+                )
             }
-            manager.distanceFilter = distanceFilter!
+            config.distanceFilter = (
+                call.getDouble("distanceFilter") ?? config.distanceFilter
+            )
+            config.elasticityMultiplier = (
+                call.getDouble("elasticityMultiplier")
+                ?? config.elasticityMultiplier
+            )
+            config.accuracyFilter = (
+                call.getDouble("accuracyFilter") ?? config.accuracyFilter
+            )
+            config.stationaryTimeout = (
+                call.getDouble("stationaryTimeout") ?? 0
+            ) / 1000
+            config.stationaryRadius = max(
+                25,
+                call.getDouble("stationaryRadius") ?? config.stationaryRadius
+            )
+            let callbackId: String = call.callbackId
+            let watcher = Watcher(
+                callbackId,
+                config: config
+            ) { [weak self = self] location in
+                self?.bridge?.savedCall(withID: callbackId)?.resolve(
+                    formatLocation(location)
+                )
+            }
+            let manager = watcher.locationManager
+            manager.delegate = self
             manager.allowsBackgroundLocationUpdates = background
             manager.showsBackgroundLocationIndicator = background
             manager.pausesLocationUpdatesAutomatically = false
@@ -145,7 +360,7 @@ public class BackgroundGeolocation: CAPPlugin,
                 if let index = self.watchers.firstIndex(
                     where: { $0.callbackId == callbackId }
                 ) {
-                    self.watchers[index].locationManager.stopUpdatingLocation()
+                    self.watchers[index].stop()
                     self.watchers.remove(at: index)
                 }
                 if let savedCall = self.bridge?.savedCall(withID: callbackId) {
@@ -214,11 +429,7 @@ public class BackgroundGeolocation: CAPPlugin,
             if let watcher = self.watchers.first(
                 where: { $0.locationManager == manager }
             ) {
-                if watcher.isLocationValid(location) {
-                    if let call = self.bridge?.savedCall(withID: watcher.callbackId) {
-                        return call.resolve(formatLocation(location))
-                    }
-                }
+                watcher.onLocation(location)
             }
         }
     }

@@ -37,6 +37,60 @@ export interface WatcherOptions {
      * @default 0
      */
     distanceFilter?: number;
+    /**
+     * Increases "distanceFilter" with speed, up to 1000 metres, so that fewer
+     * locations are reported while driving. The distance is multiplied by this
+     * number for every 5 metres per second. For example, a "distanceFilter" of
+     * 100 with a multiplier of 1 becomes 300 at 50 km/h and 600 at 110 km/h.
+     * Zero disables this behaviour.
+     * @default 0
+     */
+    elasticityMultiplier?: number;
+    /**
+     * How precise the locations should be. Lower precision uses less power.
+     *
+     * - "best": the most precise available.
+     * - "high": within about 10 metres. Same as "best" on Android.
+     * - "balanced": within about 100 metres, usually without GPS.
+     * - "low": within a few kilometres.
+     * @default "best"
+     */
+    desiredAccuracy?: "best" | "high" | "balanced" | "low";
+    /**
+     * Discards locations whose accuracy, in metres, is worse than this. Zero
+     * means that no location is discarded.
+     * @default 0
+     */
+    accuracyFilter?: number;
+    /**
+     * Android only. How often to obtain a location, in milliseconds. This has a
+     * large effect on power usage, unlike "distanceFilter" which only affects
+     * how many of those locations are reported. If "stationaryTimeout" is set, at
+     * most a third of it is used.
+     * @default 1000
+     */
+    interval?: number;
+    /**
+     * Saves power while the device is not moving. When the device has remained
+     * within "stationaryRadius" for this many milliseconds, its resting place is
+     * reported and GPS is no longer used until it moves away. Zero disables this
+     * behaviour.
+     * @default 0
+     */
+    stationaryTimeout?: number;
+    /**
+     * The distance in metres that a stationary device must move before normal
+     * updates are resumed. The minimum is 25.
+     * @default 100
+     */
+    stationaryRadius?: number;
+    /**
+     * Android only. How often to check whether a stationary device has moved, in
+     * milliseconds. Devices with a significant motion sensor also check as soon
+     * as they are carried away.
+     * @default 120000
+     */
+    stationaryInterval?: number;
 }
 
 /**
